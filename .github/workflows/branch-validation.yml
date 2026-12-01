@@ -1,0 +1,70 @@
+name: Polynomial branch validation
+on:
+  push:
+    branches:
+      - 'test/algebra-1106-c2b4ac8-20261201'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RAYON_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: c2b4ac862e85597096edcd3c2f1bfb62e2d5b85c
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Identify source and tools
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = c2b4ac862e85597096edcd3c2f1bfb62e2d5b85c
+          git diff --exit-code
+          rustc --version --verbose
+          cargo --version
+      - name: Check formatting
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path curves/Cargo.toml --all -- --check
+      - name: Verify regression and negative control
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p ark-poly --features std mul_by_vanishing_poly_uses_coset_offset -- --nocapture
+          trap 'git restore -- poly/src/polynomial/univariate/dense.rs' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('poly/src/polynomial/univariate/dense.rs')
+          s = p.read_text()
+          start = s.index('        // Coset domains vanish on x^n - offset^n, not x^n - 1.\n')
+          end = s.index('        Self::from_coefficients_vec(shifted)', start)
+          original = '''        cfg_iter_mut!(shifted)
+              .zip(&self.coeffs)
+              .for_each(|(s, c)| *s -= c);
+          '''
+          p.write_text(s[:start] + original + s[end:])
+          PY
+          set +e
+          cargo test -p ark-poly --features std mul_by_vanishing_poly_uses_coset_offset -- --nocapture > "$RUNNER_TEMP/negative-control.log" 2>&1
+          result=$?
+          set -e
+          cat "$RUNNER_TEMP/negative-control.log"
+          test "$result" -ne 0
+          grep -q 'mul_by_vanishing_poly_uses_coset_offset ... FAILED' "$RUNNER_TEMP/negative-control.log"
+          grep -q 'assertion.*left == right.*failed' "$RUNNER_TEMP/negative-control.log"
+          git restore -- poly/src/polynomial/univariate/dense.rs
+          trap - EXIT
+          git diff --exit-code
+          cargo test -p ark-poly --features std mul_by_vanishing_poly_uses_coset_offset -- --nocapture
+      - name: Run polynomial suites
+        run: |
+          set -euo pipefail
+          cargo test -p ark-poly --features std
+          cargo test -p ark-poly --features parallel
+          cargo check -p ark-poly --no-default-features
+          test "$(git rev-parse HEAD)" = c2b4ac862e85597096edcd3c2f1bfb62e2d5b85c
+          git diff --exit-code
